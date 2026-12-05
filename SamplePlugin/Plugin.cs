@@ -1,86 +1,130 @@
-﻿using Dalamud.Game.Command;
+using System;
 using Dalamud.IoC;
 using Dalamud.Plugin;
-using System.IO;
-using Dalamud.Interface.Windowing;
 using Dalamud.Plugin.Services;
-using SamplePlugin.Windows;
+using FFXIVClientStructs.FFXIV.Client.UI;
+using FFXIVClientStructs.FFXIV.Component.GUI;
 
-namespace SamplePlugin;
+namespace RuEnChatCaller;
 
 public sealed class Plugin : IDalamudPlugin
 {
     [PluginService] internal static IDalamudPluginInterface PluginInterface { get; private set; } = null!;
-    [PluginService] internal static ITextureProvider TextureProvider { get; private set; } = null!;
-    [PluginService] internal static ICommandManager CommandManager { get; private set; } = null!;
+    [PluginService] internal static IGameGui GameGui { get; private set; } = null!;
+    [PluginService] internal static IFramework Framework { get; private set; } = null!;
     [PluginService] internal static IClientState ClientState { get; private set; } = null!;
-    [PluginService] internal static IPlayerState PlayerState { get; private set; } = null!;
-    [PluginService] internal static IDataManager DataManager { get; private set; } = null!;
     [PluginService] internal static IPluginLog Log { get; private set; } = null!;
 
-    private const string CommandName = "/pmycommand";
+    private const int LangIdRussian = 0x19;
+    private const int LangIdEnglish = 0x09;
 
-    public Configuration Configuration { get; init; }
-
-    public readonly WindowSystem WindowSystem = new("SamplePlugin");
-    private ConfigWindow ConfigWindow { get; init; }
-    private MainWindow MainWindow { get; init; }
+    private bool _wasChatActive;
+    private int? _lastLangId;
+    private bool _loggedTickError;
+    private readonly ChatSounds _sounds;
 
     public Plugin()
     {
-        Configuration = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
-
-        // You might normally want to embed resources and load them from the manifest stream
-        var goatImagePath = Path.Combine(PluginInterface.AssemblyLocation.Directory?.FullName!, "goat.png");
-
-        ConfigWindow = new ConfigWindow(this);
-        MainWindow = new MainWindow(this, goatImagePath);
-
-        WindowSystem.AddWindow(ConfigWindow);
-        WindowSystem.AddWindow(MainWindow);
-
-        CommandManager.AddHandler(CommandName, new CommandInfo(OnCommand)
-        {
-            HelpMessage = "A useful message to display in /xlhelp"
-        });
-
-        // Tell the UI system that we want our windows to be drawn through the window system
-        PluginInterface.UiBuilder.Draw += WindowSystem.Draw;
-
-        // This adds a button to the plugin installer entry of this plugin which allows
-        // toggling the display status of the configuration ui
-        PluginInterface.UiBuilder.OpenConfigUi += ToggleConfigUi;
-
-        // Adds another button doing the same but for the main ui of the plugin
-        PluginInterface.UiBuilder.OpenMainUi += ToggleMainUi;
-
-        // Add a simple message to the log with level set to information
-        // Use /xllog to open the log window in-game
-        // Example Output: 00:57:54.959 | INF | [SamplePlugin] ===A cool log message from Sample Plugin===
-        Log.Information($"===A cool log message from {PluginInterface.Manifest.Name}===");
+        _sounds = new ChatSounds(PluginInterface.AssemblyLocation.DirectoryName!);
+        Framework.Update += OnFrameworkUpdate;
     }
 
     public void Dispose()
     {
-        // Unregister all actions to not leak anything during disposal of plugin
-        PluginInterface.UiBuilder.Draw -= WindowSystem.Draw;
-        PluginInterface.UiBuilder.OpenConfigUi -= ToggleConfigUi;
-        PluginInterface.UiBuilder.OpenMainUi -= ToggleMainUi;
-        
-        WindowSystem.RemoveAllWindows();
-
-        ConfigWindow.Dispose();
-        MainWindow.Dispose();
-
-        CommandManager.RemoveHandler(CommandName);
+        Framework.Update -= OnFrameworkUpdate;
+        _sounds.Dispose();
     }
 
-    private void OnCommand(string command, string args)
+    private void OnFrameworkUpdate(IFramework framework)
     {
-        // In response to the slash command, toggle the display status of our main ui
-        MainWindow.Toggle();
+        try
+        {
+            Tick();
+            _loggedTickError = false;
+        }
+        catch (Exception ex)
+        {
+            // try/catch не перехватывает AccessViolationException — при неверном layout
+            // структур процесс (игра) просто упадёт, а не попадёт сюда. Лог ограничен одним
+            // сообщением до следующего успешного тика, иначе будет флуд на каждый Framework.Update.
+            if (!_loggedTickError)
+            {
+                Log.Error(ex, "RuEnChatCaller: unhandled error in framework update");
+                _loggedTickError = true;
+            }
+        }
     }
-    
-    public void ToggleConfigUi() => ConfigWindow.Toggle();
-    public void ToggleMainUi() => MainWindow.Toggle();
+
+    private unsafe void Tick()
+    {
+        if (!ClientState.IsLoggedIn)
+        {
+            _wasChatActive = false;
+            _lastLangId = null;
+            return;
+        }
+
+        var isChatActive = IsChatInputActive();
+        if (!isChatActive)
+        {
+            _wasChatActive = false;
+            _lastLangId = null;
+            return;
+        }
+
+        // Сброс, а не просто return: иначе "чат активен, но окно не в фокусе" (Alt+Tab) и затем
+        // возврат в игру с тем же языком не даст нового сигнала, т.к. _wasChatActive останется true.
+        if (!NativeMethods.TryGetGameForegroundPrimaryLanguage(PluginInterface.UiBuilder.WindowHandlePtr, out var langId))
+        {
+            _wasChatActive = false;
+            _lastLangId = null;
+            return;
+        }
+
+        var justFocused = !_wasChatActive;
+        var languageChanged = _lastLangId.HasValue && _lastLangId.Value != langId;
+
+        if (justFocused || languageChanged)
+            PlaySoundFor(langId);
+
+        _wasChatActive = true;
+        _lastLangId = langId;
+    }
+
+    private static unsafe bool IsChatInputActive()
+    {
+        var stage = AtkStage.Instance();
+        if (stage == null)
+            return false;
+
+        var inputManager = stage->AtkInputManager;
+        if (inputManager == null || inputManager->TextInput == null)
+            return false;
+
+        var chatLog = GameGui.GetAddonByName<AddonChatLog>("ChatLog");
+        if (chatLog == null || chatLog->TextInput == null)
+            return false;
+
+        // inputManager->TextInput — общий AtkTextInput (чей получатель событий сейчас активен);
+        // chatLog->TextInput->AtkTextInputEventInterface — встроенный интерфейс конкретно
+        // компонента чата (сгенерирован через [Inherits<AtkTextInput.AtkTextInputEventInterface>]).
+        // Совпадение указателей = именно поле чата сейчас получает текстовый ввод.
+        return inputManager->IsTextInputActive
+            && inputManager->TextInput->TargetTextInputEventInterface
+               == &chatLog->TextInput->AtkTextInputEventInterface;
+    }
+
+    private void PlaySoundFor(int langId)
+    {
+        switch (langId)
+        {
+            case LangIdRussian:
+                _sounds.PlayRussian(Log);
+                break;
+            case LangIdEnglish:
+                _sounds.PlayEnglish(Log);
+                break;
+            // другой язык — тишина
+        }
+    }
 }
